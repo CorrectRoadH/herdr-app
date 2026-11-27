@@ -1,0 +1,87 @@
+name: Intel Mac release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing upstream version tag (for example, v0.1.18)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: intel-mac-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+  ZIG_VERSION: 0.16.0
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  release:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate tag
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Build Intel package
+        run: |
+          [[ "$(uname -m)" == x86_64 ]]
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [[ "v$version" == "$RELEASE_TAG" ]]
+          python3 - <<'PY'
+          from pathlib import Path
+
+          script = Path("scripts/package")
+          guard = """if [[ $os == macos && $arch != aarch64 ]]; then
+            echo "package: Intel Macs aren't supported; build from source instead." >&2
+            exit 1
+          fi
+          """
+          source = script.read_text()
+          if source.count(guard) != 1:
+              raise SystemExit("Expected Intel packaging guard changed upstream")
+          script.write_text(source.replace(guard, "", 1))
+          PY
+          scripts/package
+      - name: Verify archive and checksum
+        working-directory: dist
+        run: |
+          archive=herdr-app-macos-x86_64.tar.gz
+          executable=Herdr.app/Contents/MacOS/Herdr
+          tar -xzf "$archive" "$executable"
+          [[ "$(lipo -archs "$executable")" == x86_64 ]]
+          xcrun vtool -show-build "$executable"
+          shasum -a 256 "$archive" > "$archive.sha256"
+      - name: Publish to the fork
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive=herdr-app-macos-x86_64.tar.gz
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$archive" "$archive.sha256" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$archive" "$archive.sha256" \
+              --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Herdr $RELEASE_TAG for Intel Macs" \
+              --notes "Intel Mac (x86_64) build from the upstream tag. Ad hoc signed and unnotarized."
+          fi
