@@ -279,22 +279,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           archive=herdr-app-macos-x86_64.tar.gz
-          notes=$(cat <<EOF
+          cat > release-notes.md <<EOF
           Intel Mac (x86_64) build from upstream [\`${UPSTREAM_REPO}@${RELEASE_TAG}\`](https://github.com/${UPSTREAM_REPO}/tree/${RELEASE_TAG}) (\`${UPSTREAM_SHA}\`).
 
           - Ad hoc signed and unnotarized.
           - App auto-update checks this fork's \`latest.json\`; \`herdr-core\` updates continue using upstream \`releases.herdr.dev\`.
           EOF
-          )
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$archive" "$archive.sha256" \
               --repo "$GITHUB_REPOSITORY" --clobber
             gh release upload "$RELEASE_TAG" latest.json \
               --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes "$notes"
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
           else
             gh release create "$RELEASE_TAG" "$archive" "$archive.sha256" latest.json \
               --repo "$GITHUB_REPOSITORY" --target master \
               --title "Herdr $RELEASE_TAG for Intel Macs" \
-              --notes "$notes"
+              --notes-file release-notes.md
           fi
