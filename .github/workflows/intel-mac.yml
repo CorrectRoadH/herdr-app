@@ -1,38 +1,141 @@
 name: Intel Mac release
 
 on:
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing upstream version tag (for example, v0.1.18)
-        required: true
+        description: Optional upstream version tag (e.g. v0.1.20); leave empty to track latest upstream release
+        required: false
+        default: ""
         type: string
+      force:
+        description: Rebuild and republish even if this tag already has a release on the fork
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: intel-mac-release-${{ inputs.tag }}
+  group: intel-mac-release-${{ inputs.tag || 'auto' }}
   cancel-in-progress: false
 
 env:
-  RUST_TOOLCHAIN: 1.95.0
-  ZIG_VERSION: 0.16.0
-  RELEASE_TAG: ${{ inputs.tag }}
+  UPSTREAM_REPO: herdrdev/herdr-app
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
+      rust_toolchain: ${{ steps.resolve.outputs.rust_toolchain }}
+      zig_version: ${{ steps.resolve.outputs.zig_version }}
+    steps:
+      - name: Resolve upstream version and toolchains
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, re, subprocess
+
+          upstream = os.environ["UPSTREAM_REPO"]
+          fork_repo = os.environ["GITHUB_REPOSITORY"]
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          force = os.environ.get("INPUT_FORCE", "false").lower() == "true"
+
+          if input_tag:
+              tag = input_tag
+              if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+                  raise SystemExit(f"Invalid tag format: {tag}")
+          else:
+              latest_raw = subprocess.check_output(
+                  ["curl", "-fsSL", "--max-time", "30", "https://releases.herdr.dev/app/latest.json"],
+                  text=True,
+              )
+              version = json.loads(latest_raw).get("version", "")
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+                  raise SystemExit(f"Unexpected version in upstream latest.json: {version!r}")
+              tag = f"v{version}"
+
+          should_build = True
+          if not input_tag and not force:
+              proc = subprocess.run(
+                  ["gh", "release", "view", tag, "--repo", fork_repo, "--json", "isDraft,assets"],
+                  text=True,
+                  capture_output=True,
+              )
+              if proc.returncode == 0:
+                  data = json.loads(proc.stdout)
+                  names = {a["name"] for a in data.get("assets", [])}
+                  if (not data.get("isDraft", True)) and {
+                      "herdr-app-macos-x86_64.tar.gz",
+                      "latest.json",
+                  }.issubset(names):
+                      print(f"Release {tag} already published with archive and latest.json; skipping.")
+                      should_build = False
+
+          upstream_sha = ""
+          rust_toolchain = ""
+          zig_version = ""
+
+          if should_build:
+              upstream_sha = subprocess.check_output(
+                  ["gh", "api", f"repos/{upstream}/commits/{tag}", "--jq", ".sha"],
+                  text=True,
+              ).strip()
+              if not re.fullmatch(r"[0-9a-f]{40}", upstream_sha):
+                  raise SystemExit(f"Unexpected upstream commit SHA for {tag}: {upstream_sha!r}")
+
+              raw_b64 = subprocess.check_output(
+                  ["gh", "api", f"repos/{upstream}/contents/.github/workflows/release.yml?ref={tag}", "--jq", ".content"],
+                  text=True,
+              )
+              release_yml = base64.b64decode(raw_b64).decode()
+              rust_m = re.search(r"^\s*RUST_TOOLCHAIN:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+)['\"]?\s*$", release_yml, re.M)
+              zig_m = re.search(r"^\s*ZIG_VERSION:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+)['\"]?\s*$", release_yml, re.M)
+              if not rust_m or not zig_m:
+                  raise SystemExit(f"Failed to parse RUST_TOOLCHAIN / ZIG_VERSION from upstream release.yml at {tag}")
+              rust_toolchain = rust_m.group(1)
+              zig_version = zig_m.group(1)
+              print(f"Will build {upstream}@{tag} ({upstream_sha[:12]}) with Rust {rust_toolchain}, Zig {zig_version}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"should_build={'true' if should_build else 'false'}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"upstream_sha={upstream_sha}\n")
+              out.write(f"rust_toolchain={rust_toolchain}\n")
+              out.write(f"zig_version={zig_version}\n")
+          PY
+
   release:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
     runs-on: macos-15-intel
     timeout-minutes: 60
+    permissions:
+      contents: write
     defaults:
       run:
         shell: bash
+    env:
+      RELEASE_TAG: ${{ needs.check.outputs.tag }}
+      UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+      RUST_TOOLCHAIN: ${{ needs.check.outputs.rust_toolchain }}
+      ZIG_VERSION: ${{ needs.check.outputs.zig_version }}
     steps:
-      - name: Validate tag
-        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: refs/tags/${{ needs.check.outputs.tag }}
           submodules: true
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -41,12 +144,31 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
-      - name: Build Intel package
+      - name: Restore build cache
+        id: cache-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: intel-mac-v1-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ env.UPSTREAM_SHA }}
+          restore-keys: |
+            intel-mac-v1-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-
+            intel-mac-v1-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+      - name: Keep unchanged sources fresh
+        run: |
+          if [[ -x scripts/ci-sources ]]; then
+            scripts/ci-sources restore
+          fi
+      - name: Patch and build Intel package
         run: |
           [[ "$(uname -m)" == x86_64 ]]
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [[ "v$version" == "$RELEASE_TAG" ]]
           python3 - <<'PY'
+          import os
           from pathlib import Path
 
           script = Path("scripts/package")
@@ -59,29 +181,118 @@ jobs:
           if source.count(guard) != 1:
               raise SystemExit("Expected Intel packaging guard changed upstream")
           script.write_text(source.replace(guard, "", 1))
+
+          update_rs = Path("src/update.rs")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          old_manifest_fetch = '    let path = "app/latest.json";\n    let text = curl_text(&format!("{releases}/{path}"))?;'
+          new_manifest_fetch = (
+              '    let path = "app/latest.json";\n'
+              '    let manifest_url = if std::env::var_os("HERDR_RELEASES_URL").is_none() && releases == "https://releases.herdr.dev" {\n'
+              f'        "https://github.com/{repo}/releases/latest/download/latest.json".to_owned()\n'
+              '    } else {\n'
+              '        format!("{releases}/{path}")\n'
+              '    };\n'
+              '    let text = curl_text(&manifest_url)?;'
+          )
+          update_source = update_rs.read_text()
+          if update_source.count(old_manifest_fetch) != 1:
+              raise SystemExit("Expected updater manifest fetch snippet changed upstream")
+          update_rs.write_text(update_source.replace(old_manifest_fetch, new_manifest_fetch, 1))
           PY
           scripts/package
-      - name: Verify archive and checksum
-        working-directory: dist
+      - name: Generate checksum and update manifest
         run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          core_min=$(tr -d '[:space:]' < distribution/core-version)
           archive=herdr-app-macos-x86_64.tar.gz
-          executable=Herdr.app/Contents/MacOS/Herdr
-          tar -xzf "$archive" "$executable"
+          (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
+          sha=$(awk '{print $1}' "dist/$archive.sha256")
+          python3 - "$version" "$core_min" "$sha" <<'PY'
+          import json, os, pathlib, sys
+
+          version, core_min, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          archive = "herdr-app-macos-x86_64.tar.gz"
+          doc = {
+              "version": version,
+              "core_min": core_min,
+              "notes": f"Herdr {version}",
+              "targets": {
+                  "macos-x86_64": {
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{archive}",
+                      "sha256": sha,
+                  }
+              },
+          }
+          out = pathlib.Path("dist/latest.json")
+          out.write_text(json.dumps(doc, indent=2) + "\n")
+          print(out.read_text())
+          PY
+      - name: Verify archive, updater patch, checksum, and manifest
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          archive=herdr-app-macos-x86_64.tar.gz
+          (cd dist && shasum -a 256 -c "$archive.sha256")
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xzf "dist/$archive" -C "$tmp"
+          executable="$tmp/Herdr.app/Contents/MacOS/Herdr"
           [[ "$(lipo -archs "$executable")" == x86_64 ]]
           xcrun vtool -show-build "$executable"
-          shasum -a 256 "$archive" > "$archive.sha256"
+          [[ "$("$executable" --version)" == "herdr-app $version" ]]
+          strings "$executable" | grep -Fq "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/latest.json"
+          python3 - "$version" <<'PY'
+          import json, os, pathlib, sys
+
+          version = sys.argv[1]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          sha = pathlib.Path("dist/herdr-app-macos-x86_64.tar.gz.sha256").read_text().split()[0]
+          doc = json.loads(pathlib.Path("dist/latest.json").read_text())
+          assert doc["version"] == version, doc
+          target = doc["targets"]["macos-x86_64"]
+          assert target["sha256"] == sha, target
+          assert target["url"] == f"https://github.com/{repo}/releases/download/{tag}/herdr-app-macos-x86_64.tar.gz", target
+          PY
+      - name: Note the sources the cache was built from
+        if: steps.cache-restore.outputs.cache-hit != 'true'
+        run: |
+          if [[ -x scripts/ci-sources ]]; then
+            scripts/ci-sources record
+          fi
+      - name: Save build cache
+        if: steps.cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: intel-mac-v1-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ env.UPSTREAM_SHA }}
       - name: Publish to the fork
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           archive=herdr-app-macos-x86_64.tar.gz
+          notes=$(cat <<EOF
+          Intel Mac (x86_64) build from upstream [\`${UPSTREAM_REPO}@${RELEASE_TAG}\`](https://github.com/${UPSTREAM_REPO}/tree/${RELEASE_TAG}) (\`${UPSTREAM_SHA}\`).
+
+          - Ad hoc signed and unnotarized.
+          - App auto-update checks this fork's \`latest.json\`; \`herdr-core\` updates continue using upstream \`releases.herdr.dev\`.
+          EOF
+          )
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$archive" "$archive.sha256" \
               --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$RELEASE_TAG" latest.json \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes "$notes"
           else
-            gh release create "$RELEASE_TAG" "$archive" "$archive.sha256" \
-              --repo "$GITHUB_REPOSITORY" --verify-tag \
+            gh release create "$RELEASE_TAG" "$archive" "$archive.sha256" latest.json \
+              --repo "$GITHUB_REPOSITORY" --target master \
               --title "Herdr $RELEASE_TAG for Intel Macs" \
-              --notes "Intel Mac (x86_64) build from the upstream tag. Ad hoc signed and unnotarized."
+              --notes "$notes"
           fi
