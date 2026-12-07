@@ -241,13 +241,15 @@ jobs:
           [[ "$(lipo -archs "$executable")" == x86_64 ]]
           xcrun vtool -show-build "$executable"
           [[ "$("$executable" --version)" == "herdr-app $version" ]]
-          strings "$executable" | grep -Fq "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/latest.json"
-          python3 - "$version" <<'PY'
+          python3 - "$version" "$executable" <<'PY'
           import json, os, pathlib, sys
 
           version = sys.argv[1]
+          executable = pathlib.Path(sys.argv[2])
           repo = os.environ["GITHUB_REPOSITORY"]
           tag = os.environ["RELEASE_TAG"]
+          expected_manifest_url = f"https://github.com/{repo}/releases/latest/download/latest.json".encode()
+          assert expected_manifest_url in executable.read_bytes(), f"Missing patched updater URL {expected_manifest_url!r}"
           sha = pathlib.Path("dist/herdr-app-macos-x86_64.tar.gz.sha256").read_text().split()[0]
           doc = json.loads(pathlib.Path("dist/latest.json").read_text())
           assert doc["version"] == version, doc
